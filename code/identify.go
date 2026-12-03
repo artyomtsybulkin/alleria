@@ -24,6 +24,9 @@ var wellKnownTCP = map[int]string{
 	5986: "winrm-tls", 6379: "redis", 6443: "kube-api", 8000: "http-alt", 8080: "http-proxy",
 	8443: "https-alt", 8888: "http-alt", 9000: "http-alt", 9090: "http-alt", 9100: "jetdirect",
 	9200: "elasticsearch", 9443: "https-alt", 10250: "kubelet", 11211: "memcached", 27017: "mongodb",
+	49: "tacacs", 119: "nntp", 464: "kpasswd", 2379: "etcd", 2380: "etcd-peer", 3268: "ldap-gc",
+	3269: "ldaps-gc", 3478: "stun", 5061: "sips", 6514: "syslog-tls", 8006: "proxmox", 8123: "home-assistant",
+	8883: "mqtts", 9092: "kafka", 9300: "elasticsearch-node",
 }
 
 var wellKnownUDP = map[int]string{
@@ -31,6 +34,9 @@ var wellKnownUDP = map[int]string{
 	138: "netbios-dgm", 161: "snmp", 162: "snmp-trap", 443: "quic", 500: "ike", 514: "syslog",
 	520: "rip", 1194: "openvpn", 1812: "radius", 1900: "ssdp", 4500: "ipsec-nat", 5060: "sip",
 	5353: "mdns", 51820: "wireguard",
+	88: "kerberos", 111: "rpcbind", 389: "cldap", 464: "kpasswd", 521: "ripng", 1701: "l2tp",
+	1813: "radius-acct", 2049: "nfs", 2055: "netflow", 3389: "rdp-udp", 3478: "stun", 3479: "stun",
+	4739: "ipfix", 5404: "corosync", 5405: "corosync",
 }
 
 var tlsPorts = map[int]bool{443: true, 465: true, 636: true, 853: true, 993: true, 995: true,

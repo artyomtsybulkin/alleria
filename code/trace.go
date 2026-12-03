@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"encoding/csv"
-	"encoding/json"
 	"fmt"
 	"net"
 	"net/netip"
@@ -93,9 +92,7 @@ func runTrace(ctx context.Context, cfg *Config, st *style) error {
 	}
 	switch {
 	case cfg.JSON:
-		enc := json.NewEncoder(os.Stdout)
-		enc.SetIndent("", "  ")
-		return enc.Encode(hops)
+		return emitJSON(os.Stdout, cfg, hops)
 	case cfg.CSV:
 		w := csv.NewWriter(os.Stdout)
 		w.Write([]string{"ttl", "address", "fqdn", "rtt_ms", "status"})

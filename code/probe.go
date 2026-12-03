@@ -185,6 +185,42 @@ func udpPayload(port int) []byte {
 		b[16], b[17], b[18] = 0x01, 0x10, 0x02
 		binary.BigEndian.PutUint32(b[24:], 28)
 		return b
+	case 3478, 3479, 19302: // STUN Binding Request (RFC 5389)
+		b := make([]byte, 20)
+		b[1] = 0x01
+		binary.BigEndian.PutUint32(b[4:], 0x2112A442)
+		rand.Read(b[8:20])
+		return b
+	case 111, 2049: // ONC RPC NULL call to portmapper (100000) / NFS (100003)
+		b := make([]byte, 40)
+		rand.Read(b[:4])
+		binary.BigEndian.PutUint32(b[8:], 2) // RPC version
+		prog, vers := uint32(100000), uint32(2)
+		if port == 2049 {
+			prog, vers = 100003, 3
+		}
+		binary.BigEndian.PutUint32(b[12:], prog)
+		binary.BigEndian.PutUint32(b[16:], vers)
+		return b // procedure 0, AUTH_NULL credentials and verifier
+	case 389: // CLDAP rootDSE search (objectClass=*)
+		return []byte{0x30, 0x25, 0x02, 0x01, 0x01, 0x63, 0x20, 0x04, 0x00, 0x0a, 0x01, 0x00, 0x0a, 0x01, 0x00,
+			0x02, 0x01, 0x00, 0x02, 0x01, 0x00, 0x01, 0x01, 0x00, 0x87, 0x0b,
+			'o', 'b', 'j', 'e', 'c', 't', 'c', 'l', 'a', 's', 's', 0x30, 0x00}
+	case 520: // RIPv2 request for the whole routing table
+		b := make([]byte, 24)
+		b[0], b[1] = 1, 2
+		b[23] = 16
+		return b
+	case 521: // RIPng request for the whole routing table
+		b := make([]byte, 24)
+		b[0], b[1] = 1, 1
+		b[23] = 16
+		return b
+	case 1194: // OpenVPN P_CONTROL_HARD_RESET_CLIENT_V2 (no tls-auth)
+		b := make([]byte, 14)
+		b[0] = 0x38
+		rand.Read(b[1:9])
+		return b
 	case 5060:
 		return []byte("OPTIONS sip:alleria SIP/2.0\r\nVia: SIP/2.0/UDP 0.0.0.0:5060\r\nFrom: <sip:a@a>;tag=1\r\nTo: <sip:a@a>\r\nCall-ID: 1@alleria\r\nCSeq: 1 OPTIONS\r\nContent-Length: 0\r\n\r\n")
 	}
@@ -197,6 +233,11 @@ func udpService(port int, resp []byte) string {
 		if len(resp) > 5 && resp[0]&0x80 != 0 && binary.BigEndian.Uint32(resp[1:5]) == 0 {
 			return "quic"
 		}
+	case len(resp) >= 20 && resp[0] == 0x01 && (resp[1] == 0x01 || resp[1] == 0x11) &&
+		binary.BigEndian.Uint32(resp[4:8]) == 0x2112A442:
+		return "stun"
+	case port == 1194 && len(resp) > 0 && resp[0]>>3 == 8:
+		return "openvpn"
 	case len(resp) > 8 && string(resp[:8]) == "SIP/2.0 ":
 		return "sip"
 	case len(resp) > 9 && string(resp[:9]) == "HTTP/1.1 " && port == 1900:

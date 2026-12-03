@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"strings"
 )
 
@@ -71,9 +72,35 @@ func writeJSON(w io.Writer, cfg *Config, hosts []*HostResult) error {
 		}
 		out = append(out, j)
 	}
+	return emitJSON(w, cfg, out)
+}
+
+// emitJSON writes v as indented JSON, or as one line with --json compact.
+func emitJSON(w io.Writer, cfg *Config, v any) error {
 	enc := json.NewEncoder(w)
-	enc.SetIndent("", "  ")
-	return enc.Encode(out)
+	if !cfg.JSONCompact {
+		enc.SetIndent("", "  ")
+	}
+	return enc.Encode(v)
+}
+
+// formatMAC renders a MAC address in the style chosen with --mac.
+func formatMAC(mac net.HardwareAddr, format string) string {
+	if len(mac) == 0 {
+		return ""
+	}
+	h := fmt.Sprintf("%x", []byte(mac))
+	switch format {
+	case "cisco":
+		var parts []string
+		for i := 0; i < len(h); i += 4 {
+			parts = append(parts, h[i:min(i+4, len(h))])
+		}
+		return strings.Join(parts, ".")
+	case "win":
+		return strings.ToUpper(strings.ReplaceAll(mac.String(), ":", "-"))
+	}
+	return strings.ToUpper(mac.String())
 }
 
 func writeCSV(w io.Writer, cfg *Config, hosts []*HostResult) error {
@@ -297,7 +324,7 @@ func writeTable(w io.Writer, cfg *Config, st *style, hosts []*HostResult) {
 }
 
 func portTokens(ps []PortResult, udp, detailed bool) []string {
-	var out []string
+	var out, uncertain []string
 	for _, p := range ps {
 		switch {
 		case p.state == stateOpen && detailed:
@@ -305,14 +332,24 @@ func portTokens(ps []PortResult, udp, detailed bool) []string {
 		case p.state == stateOpen:
 			out = append(out, fmt.Sprint(p.Port))
 		case udp && p.state == stateOpenFiltered:
-			out = append(out, fmt.Sprintf("%d?", p.Port))
+			uncertain = append(uncertain, fmt.Sprintf("%d?", p.Port))
 		}
+	}
+	// a firewalled host leaves every UDP port open|filtered: summarise
+	if len(uncertain) > maxUncertainShown {
+		out = append(out, fmt.Sprintf("+%d open|filtered", len(uncertain)))
+	} else {
+		out = append(out, uncertain...)
 	}
 	if len(out) == 0 {
 		return []string{"-"}
 	}
 	return out
 }
+
+// maxUncertainShown is how many open|filtered UDP ports the table lists
+// before collapsing them into a count (JSON/CSV always list all).
+const maxUncertainShown = 6
 
 // wrapTokens joins tokens with "," and wraps them into lines of width w.
 // Detailed tokens (containing spaces) are always one per line.

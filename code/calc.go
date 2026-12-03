@@ -2,7 +2,6 @@ package main
 
 import (
 	"encoding/binary"
-	"encoding/json"
 	"fmt"
 	"math/big"
 	"net/netip"
@@ -175,9 +174,7 @@ func runCalc(cfg *Config, st *style) error {
 	}
 	r := computeCalc(strings.Join(cfg.Targets, " "), addr, bits)
 	if cfg.JSON {
-		enc := json.NewEncoder(os.Stdout)
-		enc.SetIndent("", "  ")
-		return enc.Encode(r)
+		return emitJSON(os.Stdout, cfg, r)
 	}
 	if cfg.CSV {
 		fmt.Println("address,network,prefix,netmask,wildcard,broadcast,first_host,last_host,total_addresses,usable_hosts,class,type")

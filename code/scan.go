@@ -74,6 +74,7 @@ type scanner struct {
 	recent   []*HostResult
 	seq      atomic.Uint32
 	ifMACs   map[netip.Addr]net.HardwareAddr
+	icmpOK   bool // ICMP usable for host discovery
 }
 
 func runScan(ctx context.Context, cfg *Config, st *style) error {
@@ -107,6 +108,7 @@ func runScan(ctx context.Context, cfg *Config, st *style) error {
 	}
 
 	s := &scanner{cfg: cfg, st: st, ifMACs: interfaceMACs()}
+	s.icmpOK = cfg.Ping || icmpCheck(addrs[0]) == nil
 	for i, a := range addrs {
 		s.hosts = append(s.hosts, &HostResult{Addr: a, order: i})
 	}
@@ -249,6 +251,7 @@ func (s *scanner) scanHost(ctx context.Context, h *HostResult) {
 		}
 	}
 	wg.Wait()
+	s.discover(ctx, h)
 
 	h.mu.Lock()
 	sort.Slice(h.TCP, func(i, j int) bool { return h.TCP[i].Port < h.TCP[j].Port })
@@ -261,6 +264,66 @@ func (s *scanner) scanHost(ctx context.Context, h *HostResult) {
 	if alive {
 		s.addRecent(h)
 	}
+}
+
+// discover runs nmap-style host discovery (one ICMP echo, TCP 443 and 80)
+// for hosts that port probes alone could not prove alive, e.g. when every
+// UDP port stayed open|filtered. Skipped when --ping already did the job.
+func (s *scanner) discover(ctx context.Context, h *HostResult) {
+	h.mu.Lock()
+	done := h.Alive
+	scanned := map[int]bool{}
+	for _, p := range h.TCP {
+		scanned[p.Port] = true
+	}
+	h.mu.Unlock()
+	if done || s.cfg.Ping || ctx.Err() != nil {
+		return
+	}
+	var wg sync.WaitGroup
+	if s.icmpOK {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if !s.acquire(ctx) {
+				return
+			}
+			o := s.pingOpt
+			o.Payload, o.DF = 32, false
+			o.Seq = int(s.seq.Add(1))
+			r, err := pingOnce(ctx, h.Addr, o)
+			s.release()
+			if err == nil && r.Kind == replyEcho {
+				h.mu.Lock()
+				h.markAlive("icmp")
+				h.probeRTTSum += r.RTT
+				h.probeRTTN++
+				h.mu.Unlock()
+			}
+		}()
+	}
+	for _, port := range []int{443, 80} {
+		if scanned[port] {
+			continue
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if !s.acquire(ctx) {
+				return
+			}
+			r := probeTCP(ctx, s.cfg, h.Addr, port, true)
+			s.release()
+			if r.state == stateOpen || r.state == stateClosed {
+				h.mu.Lock()
+				h.markAlive("tcp-discovery")
+				h.probeRTTSum += r.RTT
+				h.probeRTTN++
+				h.mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
 }
 
 func (s *scanner) addRecent(h *HostResult) {
@@ -388,7 +451,7 @@ func (s *scanner) applyARP() {
 		if !ok {
 			continue
 		}
-		h.MAC = strings.ToUpper(mac.String())
+		h.MAC = formatMAC(mac, s.cfg.MACFormat)
 		h.Vendor = vendorOf(mac)
 		h.markAlive("arp")
 	}

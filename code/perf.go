@@ -19,24 +19,32 @@ import (
 
 // Performance test protocol.
 //
-// TCP: the client opens --threads connections, each starting with a 16-byte
-// header ("ALRT", version, 3 reserved, 8-byte session id), streams data for
-// --time seconds and half-closes. The listener answers with the number of
-// bytes it received and the receive duration (2 x uint64), then closes.
+// TCP: the client opens --threads connections, each starting with a 56-byte
+// header ("ALRT", version 2, flags, 2 reserved, 8-byte session id, 8-byte
+// unix time ns, 32-byte HMAC-SHA256 of the first 24 bytes keyed with --key).
+// The listener answers with one status byte (0 = accepted, 1 = bad key).
+// The client then streams data for --time seconds and half-closes; the
+// listener answers with the bytes it received and the receive duration
+// (2 x uint64), then closes.
 //
-// UDP: 32-byte header ("ALRU", type, reserved, stream id, session, per-stream
-// seq, send time ns) followed by padding. A fin carries the total number of
-// packets sent in the seq field. type 1 = data, 2 = fin, 3 = report. The listener
-// answers a fin with a report: packets, bytes, duration ns, jitter ns,
-// out-of-order packets.
+// UDP: 48-byte header ("ALRU", type, reserved, stream id, session, per-stream
+// seq, send time ns, 16-byte session token = HMAC(key, sid)) followed by
+// padding. type 1 = data, 2 = fin, 3 = report, 4 = auth failed, 5 = hello,
+// 6 = hello accepted. A session starts with hello; a fin carries the total
+// number of packets sent in the seq field and is answered with a report:
+// packets, bytes, duration ns, jitter ns, out-of-order packets.
 
 const (
-	tcpMagic  = "ALRT"
-	udpMagic  = "ALRU"
-	udpHdrLen = 32
-	pktData   = 1
-	pktFin    = 2
-	pktReport = 3
+	tcpMagic   = "ALRT"
+	udpMagic   = "ALRU"
+	tcpHdrLen  = 56
+	udpHdrLen  = 48
+	pktData    = 1
+	pktFin     = 2
+	pktReport  = 3
+	pktAuthNo  = 4
+	pktHello   = 5
+	pktHelloOK = 6
 )
 
 func perfPort(cfg *Config) int {
@@ -81,6 +89,17 @@ func stamp() string { return time.Now().Format("15:04:05") }
 
 func runListen(ctx context.Context, cfg *Config, st *style) error {
 	port := perfPort(cfg)
+	if cfg.KeySet && cfg.Key == "" {
+		cfg.Key = generateKey()
+	}
+	if cfg.Key != "" {
+		proto := "tcp"
+		if cfg.UDP {
+			proto = "udp"
+		}
+		fmt.Printf("%s %s\n%s\n", st.c(cBold, "key:"), st.c(cYellow+cBold, cfg.Key),
+			st.c(cDim, fmt.Sprintf("clients must use: alleria --test --%s %d <this-host> --key %s", proto, port, cfg.Key)))
+	}
 	if cfg.TCP {
 		return listenTCP(ctx, cfg, st, port)
 	}
@@ -106,6 +125,7 @@ func listenTCP(ctx context.Context, cfg *Config, st *style, port int) error {
 
 	var mu sync.Mutex
 	sessions := map[uint64]*tcpSession{}
+	rejected := map[uint64]bool{}
 	for {
 		c, err := ln.Accept()
 		if err != nil {
@@ -117,14 +137,37 @@ func listenTCP(ctx context.Context, cfg *Config, st *style, port int) error {
 		go func(c net.Conn) {
 			defer c.Close()
 			peer, _, _ := net.SplitHostPort(c.RemoteAddr().String())
-			hdr := make([]byte, 16)
+			hdr := make([]byte, tcpHdrLen)
 			c.SetReadDeadline(time.Now().Add(10 * time.Second))
-			if _, err := io.ReadFull(c, hdr); err != nil || string(hdr[:4]) != tcpMagic {
+			if k, err := io.ReadFull(c, hdr); err != nil || string(hdr[:4]) != tcpMagic {
+				if cfg.Key != "" {
+					fmt.Printf("%s %s %s\n", st.c(cDim, stamp()), st.c(cCyan, peer), st.c(cRed, "rejected: not an alleria client"))
+					return
+				}
+				c.SetReadDeadline(time.Time{})
 				n, _ := io.Copy(io.Discard, c)
-				fmt.Printf("%s %s raw connection, %s received\n", st.c(cDim, stamp()), st.c(cCyan, peer), fmtBytes(float64(n)))
+				fmt.Printf("%s %s raw connection, %s received\n", st.c(cDim, stamp()), st.c(cCyan, peer), fmtBytes(float64(n)+float64(k)))
 				return
 			}
 			c.SetReadDeadline(time.Time{})
+			if !tcpHeaderValid(cfg.Key, hdr) {
+				c.Write([]byte{1})
+				sid := binary.BigEndian.Uint64(hdr[8:])
+				mu.Lock()
+				first := !rejected[sid]
+				rejected[sid] = true
+				if len(rejected) > 1024 {
+					clear(rejected)
+				}
+				mu.Unlock()
+				if first {
+					fmt.Printf("%s %s %s\n", st.c(cDim, stamp()), st.c(cCyan, peer), st.c(cRed, "rejected: wrong or missing --key"))
+				}
+				return
+			}
+			if _, err := c.Write([]byte{0}); err != nil {
+				return
+			}
 			sid := binary.BigEndian.Uint64(hdr[8:])
 			mu.Lock()
 			s := sessions[sid]
@@ -196,6 +239,7 @@ func listenUDP(ctx context.Context, cfg *Config, st *style, port int) error {
 
 	var mu sync.Mutex
 	sessions := map[uint64]*udpSession{}
+	rejected := map[uint64]bool{}
 	var wg sync.WaitGroup
 	for i := 0; i < cfg.Threads; i++ {
 		wg.Add(1)
@@ -220,15 +264,36 @@ func listenUDP(ctx context.Context, cfg *Config, st *style, port int) error {
 				sent := int64(binary.BigEndian.Uint64(buf[24:]))
 				mu.Lock()
 				s := sessions[sid]
-				if s == nil {
-					if typ != pktData {
-						mu.Unlock()
-						continue
-					}
+				token := udpToken(cfg.Key, sid)
+				tokenOK := string(buf[32:48]) == string(token[:])
+				if typ == pktHello {
+					reply := make([]byte, udpHdrLen)
+					copy(reply, buf[:udpHdrLen])
 					peer, _, _ := net.SplitHostPort(from.String())
-					s = &udpSession{peer: peer, first: now, maxSeq: map[uint16]uint64{}}
-					sessions[sid] = s
-					fmt.Printf("%s %s test started\n", st.c(cDim, stamp()), st.c(cCyan, peer))
+					if !tokenOK {
+						reply[4] = pktAuthNo
+						if !rejected[sid] {
+							rejected[sid] = true
+							fmt.Printf("%s %s %s\n", st.c(cDim, stamp()), st.c(cCyan, peer), st.c(cRed, "rejected: wrong or missing --key"))
+						}
+					} else {
+						reply[4] = pktHelloOK
+						if s == nil {
+							s = &udpSession{peer: peer, first: now, maxSeq: map[uint16]uint64{}}
+							sessions[sid] = s
+							fmt.Printf("%s %s test started\n", st.c(cDim, stamp()), st.c(cCyan, peer))
+						}
+					}
+					pc.WriteTo(reply, from)
+					mu.Unlock()
+					continue
+				}
+				if s == nil || !tokenOK {
+					mu.Unlock()
+					continue
+				}
+				if s.packets == 0 && typ == pktData {
+					s.first = now
 				}
 				switch typ {
 				case pktData:
@@ -257,11 +322,12 @@ func listenUDP(ctx context.Context, cfg *Config, st *style, port int) error {
 						copy(r, udpMagic)
 						r[4] = pktReport
 						binary.BigEndian.PutUint64(r[8:], sid)
-						binary.BigEndian.PutUint64(r[32:], s.packets)
-						binary.BigEndian.PutUint64(r[40:], s.bytes)
-						binary.BigEndian.PutUint64(r[48:], uint64(dur))
-						binary.BigEndian.PutUint64(r[56:], uint64(s.jitter))
-						binary.BigEndian.PutUint64(r[64:], s.ooo)
+						copy(r[32:48], token[:])
+						binary.BigEndian.PutUint64(r[48:], s.packets)
+						binary.BigEndian.PutUint64(r[56:], s.bytes)
+						binary.BigEndian.PutUint64(r[64:], uint64(dur))
+						binary.BigEndian.PutUint64(r[72:], uint64(s.jitter))
+						binary.BigEndian.PutUint64(r[80:], s.ooo)
 						s.reported, s.finAt = r, now
 						sentPkts := seq // fin carries the total number of packets sent
 						loss := 0.0
@@ -279,6 +345,9 @@ func listenUDP(ctx context.Context, cfg *Config, st *style, port int) error {
 					if v.reported != nil && now.Sub(v.finAt) > 30*time.Second {
 						delete(sessions, k)
 					}
+				}
+				if len(rejected) > 1024 {
+					clear(rejected)
 				}
 				mu.Unlock()
 			}
@@ -370,14 +439,21 @@ func testTCP(ctx context.Context, cfg *Config, st *style, dst netip.Addr, port i
 		go func(c net.Conn) {
 			defer wg.Done()
 			defer c.Close()
-			hdr := make([]byte, 16)
-			copy(hdr, tcpMagic)
-			hdr[4] = 1
-			binary.BigEndian.PutUint64(hdr[8:], sid)
-			if _, err := c.Write(hdr); err != nil {
+			if _, err := c.Write(tcpHeader(cfg.Key, sid)); err != nil {
 				errs <- err
 				return
 			}
+			c.SetReadDeadline(time.Now().Add(5 * time.Second))
+			status := []byte{0xff}
+			if _, err := io.ReadFull(c, status); err != nil || status[0] != 0 {
+				if status[0] == 1 {
+					errs <- fmt.Errorf("listener requires a matching --key (the key is shown by alleria --listen)")
+				} else {
+					errs <- fmt.Errorf("no handshake from listener (is it alleria --listen --tcp?)")
+				}
+				return
+			}
+			c.SetReadDeadline(time.Time{})
 			buf := make([]byte, 128<<10)
 			rand.Read(buf)
 			go func() { <-tctx.Done(); c.SetWriteDeadline(time.Now()) }()
@@ -450,6 +526,10 @@ func testUDP(ctx context.Context, cfg *Config, st *style, addr string, sid uint6
 		conns[i].SetWriteBuffer(4 << 20)
 		defer c.Close()
 	}
+	token := udpToken(cfg.Key, sid)
+	if err := udpHello(conns[0], sid, token); err != nil {
+		return err
+	}
 	var packets atomic.Uint64
 	var sent atomic.Uint64
 	tctx, cancel := context.WithTimeout(ctx, cfg.Duration)
@@ -471,6 +551,7 @@ func testUDP(ctx context.Context, cfg *Config, st *style, addr string, sid uint6
 			pkt[4], pkt[5] = pktData, 0
 			binary.BigEndian.PutUint16(pkt[6:], uint16(stream))
 			binary.BigEndian.PutUint64(pkt[8:], sid)
+			copy(pkt[32:48], token[:])
 			var mine, seq uint64
 			for tctx.Err() == nil {
 				binary.BigEndian.PutUint64(pkt[16:], seq+1)
@@ -504,6 +585,7 @@ func testUDP(ctx context.Context, cfg *Config, st *style, addr string, sid uint6
 	fin[4] = pktFin
 	binary.BigEndian.PutUint64(fin[8:], sid)
 	binary.BigEndian.PutUint64(fin[16:], total)
+	copy(fin[32:48], token[:])
 	c := conns[0]
 	var report []byte
 	buf := make([]byte, 2048)
@@ -529,11 +611,11 @@ func testUDP(ctx context.Context, cfg *Config, st *style, addr string, sid uint6
 		fmt.Println(st.c(cYellow, "no report from listener (is it alleria --listen --udp?)"))
 		return nil
 	}
-	pk := binary.BigEndian.Uint64(report[32:])
-	by := binary.BigEndian.Uint64(report[40:])
-	d := time.Duration(binary.BigEndian.Uint64(report[48:]))
-	jit := time.Duration(binary.BigEndian.Uint64(report[56:]))
-	ooo := binary.BigEndian.Uint64(report[64:])
+	pk := binary.BigEndian.Uint64(report[48:])
+	by := binary.BigEndian.Uint64(report[56:])
+	d := time.Duration(binary.BigEndian.Uint64(report[64:]))
+	jit := time.Duration(binary.BigEndian.Uint64(report[72:]))
+	ooo := binary.BigEndian.Uint64(report[80:])
 	lost := total - min(total, pk)
 	loss := 0.0
 	if total > 0 {
